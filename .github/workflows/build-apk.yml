@@ -1,0 +1,91 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Prepare web bundle
+        run: |
+          rm -rf .build_src www
+          mkdir -p .build_src www
+
+          SRC_HTML=""
+          if [ -f "app_template.html" ]; then
+            SRC_HTML="app_template.html"
+          elif [ -f "index.html" ]; then
+            SRC_HTML="index.html"
+          else
+            SRC_HTML=$(find . -maxdepth 4 \
+              -not -path '*/.*' \
+              -not -path './node_modules*' \
+              -not -path './android*' \
+              -not -path './www*' \
+              -type f -name "*.html" | head -n 1)
+          fi
+
+          if [ -z "$SRC_HTML" ]; then
+            echo "Error: No source HTML file found outside www/android."
+            find . -maxdepth 3 -not -path '*/.*' -not -path './node_modules*'
+            exit 1
+          fi
+
+          echo "Staging HTML from: $SRC_HTML"
+          cp "$SRC_HTML" .build_src/index.html
+          cp .build_src/index.html www/index.html
+          rm -rf .build_src
+
+      - name: Create package.json and Capacitor config
+        run: |
+          cat << 'EOF' > package.json
+          {
+            "name": "staff-production-tracker",
+            "version": "1.0.0",
+            "private": true
+          }
+          EOF
+
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.branchops.production",
+            "appName": "Staff Production Tracker",
+            "webDir": "www"
+          }
+          EOF
+
+          npm install @capacitor/core @capacitor/cli @capacitor/android
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap copy android
+
+      - name: Build debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: production-tracker-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
