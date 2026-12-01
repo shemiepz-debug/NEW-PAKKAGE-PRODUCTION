@@ -1,0 +1,9 @@
+{
+  "appId": "com.branchops.production",
+  "appName": "Staff Production Tracker",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}
