@@ -701,4 +701,713 @@ function dateOffsetStr(days) {
 }
 function todayStr() { return dateOffsetStr(0); }
 function fmtDate(s) { const [y, m, d] = String(s).split('-').map(Number); if (!y) return s; return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday:'short', day:'numeric', month:'short', year:'numeric' }); }
-function fmtTime(iso) { try { return new Date(iso).toLocaleString(undefined, { day:'numeric', month:'short', hour:'2-digit', minute
+function fmtTime(iso) { try { return new Date(iso).toLocaleString(undefined, { day:'numeric', month:'short', hour:'2-digit', minute:'2-digit' }); } catch (e) { return iso || ''; } }
+function monthsList() {
+  const out = [], d = new Date(); d.setDate(1);
+  for (let i = 0; i < HISTORY_MONTHS; i++) {
+    out.push({ ym: d.getFullYear() + '-' + pad(d.getMonth() + 1), label: d.toLocaleDateString(undefined, { month:'short', year:'numeric' }) });
+    d.setMonth(d.getMonth() - 1);
+  }
+  return out;
+}
+function cutoffDate() { const m = monthsList(); return m[m.length - 1].ym + '-01'; }
+
+let _toastT;
+function toast(txt, type) {
+  const t = $('toast'); t.textContent = txt; t.className = 'show ' + (type || '');
+  clearTimeout(_toastT); _toastT = setTimeout(() => { t.className = ''; }, 3000);
+}
+
+/* Quick Back-Date Controls */
+function updateQuickDateButtons() {
+  const val = $('inDate').value;
+  $('qToday').classList.toggle('active', val === dateOffsetStr(0));
+  $('qYesterday').classList.toggle('active', val === dateOffsetStr(-1));
+  $('qTwoDays').classList.toggle('active', val === dateOffsetStr(-2));
+}
+function setQuickDate(offsetDays) {
+  $('inDate').value = dateOffsetStr(offsetDays);
+  onDateChange();
+}
+function onDateChange() {
+  updateQuickDateButtons();
+  loadDateOrTemplate();
+}
+
+/* Deleted queue helpers */
+function getDeletedQueue() {
+  try { const arr = JSON.parse(localStorage.getItem(LS_DELETED_QUEUE) || '[]'); return Array.isArray(arr) ? arr : []; } catch (e) { return []; }
+}
+function setDeletedQueue(arr) {
+  try { localStorage.setItem(LS_DELETED_QUEUE, JSON.stringify(arr)); } catch (e) {}
+}
+function queueDeletion(stfId, date, id) {
+  const q = getDeletedQueue().filter(x => !(x.stfId === stfId && x.date === date));
+  q.push({ stfId, date, id: id || '', at: new Date().toISOString() });
+  setDeletedQueue(q);
+}
+
+/* ============================== INDEXEDDB ============================== */
+let _dbp = null;
+function openDB() {
+  if (_dbp) return _dbp;
+  _dbp = new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error('IndexedDB not available'));
+    const rq = indexedDB.open('bo_staff_production', 1);
+    rq.onupgradeneeded = () => {
+      const db = rq.result;
+      if (!db.objectStoreNames.contains('entries')) {
+        const s = db.createObjectStore('entries', { keyPath: 'key' });
+        s.createIndex('stfId', 'stfId'); s.createIndex('date', 'date'); s.createIndex('dirty', 'dirty');
+      }
+      if (!db.objectStoreNames.contains('log')) {
+        const l = db.createObjectStore('log', { keyPath: 'lid', autoIncrement: true });
+        l.createIndex('key', 'key');
+      }
+    };
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error || new Error('IndexedDB open failed'));
+  });
+  return _dbp;
+}
+async function tx(store, mode, fn) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(store, mode), s = t.objectStore(store);
+    let result;
+    Promise.resolve(fn(s)).then(r => { result = r; }).catch(reject);
+    t.oncomplete = () => resolve(result);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('transaction aborted'));
+  });
+}
+const rq2p = rq => new Promise((res, rej) => { rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error); });
+const dbGet = (store, key) => tx(store, 'readonly', s => rq2p(s.get(key)));
+const dbPut = (store, val) => tx(store, 'readwrite', s => rq2p(s.put(val)));
+const dbDel = (store, key) => tx(store, 'readwrite', s => rq2p(s.delete(key)));
+const dbAllByIndex = (store, index, q) => tx(store, 'readonly', s => rq2p(s.index(index).getAll(q)));
+
+const entryKey = (stfId, date) => stfId + '|' + date;
+async function myEntries() { return currentUser ? (await dbAllByIndex('entries', 'stfId', currentUser.stfId)).sort((a, b) => b.date.localeCompare(a.date)) : []; }
+async function logsFor(key) { return (await dbAllByIndex('log', 'key', key)).sort((a, b) => b.at.localeCompare(a.at)); }
+async function addLog(key, action, changes) { await dbPut('log', { key, at: new Date().toISOString(), action, changes: changes || [] }); }
+
+async function pruneOld() {
+  const cut = cutoffDate();
+  const all = await myEntries();
+  for (const e of all) {
+    if (e.date < cut && !e.dirty) {
+      await dbDel('entries', e.key);
+      const lg = await logsFor(e.key);
+      for (const l of lg) await dbDel('log', l.lid);
+    }
+  }
+}
+
+/* ============================== SERVER ============================== */
+function withTimeout(ms) {
+  const c = new AbortController();
+  const tid = setTimeout(() => c.abort(), ms);
+  return { signal: c.signal, clear: () => clearTimeout(tid) };
+}
+
+async function fetchServerState() {
+  const t = withTimeout(20000);
+  try {
+    const res = await fetch(SERVER_URL + '/api/state?since=0', {
+      headers: { 'X-Access-Key': ACCESS_KEY },
+      cache: 'no-store',
+      signal: t.signal
+    });
+    if (res.status === 401) throw new Error('Server authentication failed.');
+    if (!res.ok) throw new Error('Server connection failed (' + res.status + ')');
+    const data = await res.json(), k = data.keys || {};
+    stateData.stf = (k.stf && k.stf.v) || [];
+    stateData.prodUsers = (k.prodUsers && k.prodUsers.v) || {};
+    stateData.prodLogs = (k.prodLogs && k.prodLogs.v) || [];
+    stateData.prodRecipes = (k.prodRecipes && k.prodRecipes.v) || [];
+    stateData.prodLogsRev = (k.prodLogs && k.prodLogs.rev) || 0;
+    try { localStorage.setItem(LS_CACHE, JSON.stringify({ recipes: stateData.prodRecipes, at: Date.now() })); } catch (e) {}
+  } finally {
+    t.clear();
+  }
+}
+function loadCache() {
+  try { const c = JSON.parse(localStorage.getItem(LS_CACHE) || 'null'); if (c && Array.isArray(c.recipes)) stateData.prodRecipes = c.recipes; } catch (e) {}
+}
+
+/* ============================== LOGIN ============================== */
+async function doLogin() {
+  const sid = $('inStaffId').value.trim().toUpperCase(), pwd = $('inPass').value.trim();
+  if (!sid || !pwd) return toast('Enter Staff ID and Password', 'bad');
+  const btn = $('btnLogin');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Signing in...';
+  try {
+    await fetchServerState();
+    const u = Object.values(stateData.prodUsers).find(x => x && (x.staffCode || '').toUpperCase() === sid && x.active !== false && x.password);
+    if (!u || u.password !== pwd) throw new Error('Invalid Staff ID or Password, or access disabled.');
+    const stf = stateData.stf.find(s => s.id === u.stfId) || {};
+    currentUser = { stfId: u.stfId, staffCode: u.staffCode, name: stf.name || u.staffName || sid, branch: stf.branch || u.branch || 'Main Branch', section: u.section || 'Snacks' };
+    localStorage.setItem(LS_SESS, JSON.stringify(currentUser));
+    await openApp();
+  } catch (err) {
+    toast(err.name === 'AbortError' ? 'Server unreachable. Check internet.' : (err.message || String(err)), 'bad');
+  } finally { btn.disabled = false; btn.textContent = 'Sign In'; }
+}
+function logout() {
+  localStorage.removeItem(LS_SESS); currentUser = null;
+  ['viewApp', 'tabs', 'btnMenu', 'syncPill', 'menuCard'].forEach(i => $(i).classList.add('hide'));
+  $('viewLogin').classList.remove('hide');
+}
+function toggleMenu() { $('menuCard').classList.toggle('hide'); }
+
+/* ============================== EASY iOS ITEM SEARCH SHEET ============================== */
+function getAvailableOutputItems() {
+  const recs = Array.isArray(stateData.prodRecipes) ? stateData.prodRecipes : [];
+  const uId = currentUser && currentUser.stfId ? String(currentUser.stfId) : '';
+  const uName = currentUser && currentUser.name ? String(currentUser.name).trim().toLowerCase() : '';
+  const list = recs.filter(r => {
+    const mId = String(r.makerId || '').trim(), mName = String(r.makerName || '').trim().toLowerCase();
+    if (!mId && !mName) return true;
+    return (uId && mId && uId === mId) || (uName && mName && uName === mName);
+  }).map(r => ({ name: String(r.outputName || '').trim(), unit: r.unit || 'pcs', ingredients: r.ingredients || [] })).filter(x => x.name);
+
+  if (list.length) return list;
+  return DEFAULT_OUTPUT_ITEMS.map(n => ({ name: n, unit: 'pcs', ingredients: [] }));
+}
+
+function openItemPicker(btnEl) {
+  _activePickerRow = btnEl.closest('.item-row');
+  $('sheetSearchInput').value = '';
+  renderSheetItems();
+  $('itemPickerSheet').classList.remove('hide');
+  setTimeout(() => $('sheetSearchInput').focus(), 60);
+}
+
+function closeItemPicker() {
+  $('itemPickerSheet').classList.add('hide');
+  _activePickerRow = null;
+}
+
+function renderSheetItems() {
+  const rawTyped = $('sheetSearchInput').value.trim();
+  const q = rawTyped.toLowerCase();
+  const items = getAvailableOutputItems();
+  const filtered = q ? items.filter(x => x.name.toLowerCase().includes(q)) : items;
+  const box = $('sheetItemsList');
+
+  _sheetShownItems = filtered.map(x => ({ name: x.name, unit: x.unit }));
+  if (rawTyped && !filtered.some(x => x.name.toLowerCase() === q)) {
+    _sheetShownItems.push({ name: rawTyped, unit: 'pcs', isCustom: true });
+  }
+
+  box.innerHTML = _sheetShownItems.map((x, idx) =>
+    `<button type="button" class="sheet-item" style="${x.isCustom ? 'color:var(--brand);font-weight:600' : ''}" onclick="pickSheetIndex(${idx})">` +
+      `<span>${x.isCustom ? '+ Use "' + esc(x.name) + '"' : esc(x.name)}</span>` +
+      `<span class="u-tag">${x.isCustom ? 'Custom' : esc(x.unit)}</span>` +
+    `</button>`
+  ).join('') || '<div class="empty">No items found.</div>';
+}
+
+function pickSheetIndex(idx) {
+  const item = _sheetShownItems[idx];
+  if (item) selectSheetItem(item.name, item.unit);
+}
+
+function selectSheetItem(name, unit) {
+  if (_activePickerRow) {
+    const hiddenInp = _activePickerRow.querySelector('.i-name');
+    const pickBtn = _activePickerRow.querySelector('.item-pick-btn');
+    const unitSel = _activePickerRow.querySelector('.i-unit');
+    const qtyInp = _activePickerRow.querySelector('.i-qty');
+
+    hiddenInp.value = name;
+    pickBtn.classList.remove('empty-val');
+    pickBtn.querySelector('.lbl').textContent = name;
+    if (unit) unitSel.value = unit;
+
+    refreshStaffRecipePreview();
+    closeItemPicker();
+    if (qtyInp && !qtyInp.value) setTimeout(() => qtyInp.focus(), 60);
+  } else {
+    closeItemPicker();
+  }
+}
+
+const UNITS = ['pcs', 'Kg', 'kg', 'g', 'Ltr', 'L', 'ml', 'pkt', 'box', 'tray'];
+
+function addRow(containerId, name, qty, unit, autoOpenPicker) {
+  name = name || ''; qty = qty == null ? '' : qty; unit = unit || 'pcs';
+  const div = document.createElement('div'); div.className = 'item-row';
+  const outItems = getAvailableOutputItems();
+  const matched = outItems.find(o => o.name.toLowerCase() === name.trim().toLowerCase());
+  const unitOpts = u => UNITS.map(x => `<option value="${x}" ${x === u ? 'selected' : ''}>${x}</option>`).join('');
+  const displayLabel = name ? esc(name) : 'Select / Search Item';
+
+  div.innerHTML =
+    `<input type="hidden" class="i-name" value="${esc(name)}">` +
+    `<button type="button" class="item-pick-btn ${name ? '' : 'empty-val'}" onclick="openItemPicker(this)">` +
+      `<span class="lbl">${displayLabel}</span>` +
+      `<svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>` +
+    `</button>` +
+    `<input type="number" inputmode="decimal" step="any" min="0" placeholder="Qty" aria-label="Quantity" value="${esc(qty)}" class="i-qty" oninput="refreshStaffRecipePreview()">` +
+    `<select class="i-unit" aria-label="Unit">${unitOpts(matched ? matched.unit : unit)}</select>` +
+    `<button type="button" class="row-del" aria-label="Remove item" onclick="this.parentElement.remove();refreshStaffRecipePreview();">×</button>`;
+  $(containerId).appendChild(div);
+
+  if (autoOpenPicker) {
+    openItemPicker(div.querySelector('.item-pick-btn'));
+  }
+}
+
+function computeStaffAutoRaw(produced) {
+  const recs = Array.isArray(stateData.prodRecipes) ? stateData.prodRecipes : [], map = new Map();
+  (produced || []).forEach(p => {
+    const pName = String(p.name || '').trim().toLowerCase(), pQty = parseFloat(p.qty) || 0;
+    if (!pName || pQty <= 0) return;
+    const rec = recs.find(r => String(r.outputName || '').trim().toLowerCase() === pName);
+    if (!rec || !Array.isArray(rec.ingredients)) return;
+    rec.ingredients.forEach(ing => {
+      const iName = String(ing.name || '').trim(), iUnit = String(ing.unit || 'Kg').trim(), per = parseFloat(ing.qtyPerUnit) || 0;
+      if (!iName || per <= 0) return;
+      const key = iName.toLowerCase() + '||' + iUnit.toLowerCase();
+      const cur = map.get(key) || { name: iName, qty: 0, unit: iUnit };
+      cur.qty = Math.round((cur.qty + pQty * per) * 1000) / 1000; map.set(key, cur);
+    });
+  });
+  return [...map.values()];
+}
+
+function refreshStaffRecipePreview() {
+  const pv = $('recipeCalcPreview'); if (!pv) return;
+  const rows = readRows('prodList').map(x => ({ name: x.name, qty: x.qty }));
+  const raw = computeStaffAutoRaw(rows);
+  pv.innerHTML = raw.length ? raw.map(x => `<div>• <b>${esc(x.name)}</b>: <b>${x.qty} ${esc(x.unit)}</b></div>`).join('') : 'No matching recipe raw materials for current output entry.';
+}
+
+function readRows(containerId) {
+  const out = [];
+  document.querySelectorAll('#' + containerId + ' .item-row').forEach(r => {
+    const name = r.querySelector('.i-name').value.trim(), qty = parseFloat(r.querySelector('.i-qty').value), unit = r.querySelector('.i-unit').value;
+    if (name && !isNaN(qty) && qty > 0) out.push({ name, qty, unit });
+  });
+  return out;
+}
+
+async function loadDateOrTemplate() {
+  if (!currentUser) return;
+  const dt = $('inDate').value;
+  $('prodList').innerHTML = ''; $('editNote').classList.add('hide');
+  const mine = await myEntries();
+  let existing = mine.find(e => e.date === dt);
+  if (!existing) { const s = (stateData.prodLogs || []).find(l => l.stfId === currentUser.stfId && l.date === dt); if (s) existing = s; }
+  const delBtn = $('btnDeleteCurrent');
+  if (existing) {
+    (existing.produced || []).forEach(i => addRow('prodList', i.name, i.qty, i.unit, false));
+    $('inNotes').value = existing.notes || '';
+    if (existing.section) $('inSection').value = existing.section;
+    const n = $('editNote'); n.className = 'alert ok';
+    n.textContent = 'Editing saved entry for ' + fmtDate(dt) + '.';
+    if (delBtn) delBtn.classList.remove('hide');
+  } else {
+    if (delBtn) delBtn.classList.add('hide');
+    const prev = mine.find(e => e.date < dt) || (stateData.prodLogs || []).filter(l => l.stfId === currentUser.stfId && l.date < dt).sort((a, b) => b.date.localeCompare(a.date))[0];
+    if (prev && (prev.produced || []).length) {
+      prev.produced.forEach(i => addRow('prodList', i.name, '', i.unit, false));
+      const n = $('editNote'); n.className = 'alert ok'; n.textContent = "Previous day's items loaded. Enter quantities and save.";
+    } else addRow('prodList', '', '', 'pcs', false);
+    $('inNotes').value = '';
+  }
+  refreshStaffRecipePreview();
+}
+
+/* ============================== SAVE & DELETE ============================== */
+function diffEntries(a, b) {
+  if (!a) return ['Created with ' + b.produced.length + ' item(s)'];
+  const out = [], key = x => x.name.trim().toLowerCase();
+  const am = new Map((a.produced || []).map(x => [key(x), x])), bm = new Map(b.produced.map(x => [key(x), x]));
+  b.produced.forEach(x => {
+    const o = am.get(key(x));
+    if (!o) out.push('Added ' + x.name + ' ' + x.qty + ' ' + x.unit);
+    else if (o.qty !== x.qty || o.unit !== x.unit) out.push(x.name + ': ' + o.qty + ' ' + o.unit + ' → ' + x.qty + ' ' + x.unit);
+  });
+  (a.produced || []).forEach(x => { if (!bm.has(key(x))) out.push('Removed ' + x.name + ' ' + x.qty + ' ' + x.unit); });
+  if ((a.notes || '') !== (b.notes || '')) out.push('Notes changed');
+  if (a.section && a.section !== b.section) out.push('Section: ' + a.section + ' → ' + b.section);
+  return out;
+}
+
+let _saving = false;
+async function saveEntry() {
+  if (_saving) return;
+  const dt = $('inDate').value, produced = readRows('prodList');
+  if (!dt) return toast('Select a date', 'bad');
+  if (!produced.length) return toast('Enter at least one item and quantity', 'bad');
+  _saving = true; const btn = $('btnSave'); btn.disabled = true;
+  try {
+    setDeletedQueue(getDeletedQueue().filter(x => !(x.stfId === currentUser.stfId && x.date === dt)));
+
+    const key = entryKey(currentUser.stfId, dt), old = await dbGet('entries', key);
+    const rec = {
+      key, id: (old && old.id) || ((stateData.prodLogs.find(l => l.stfId === currentUser.stfId && l.date === dt) || {}).id) || ('pr_' + Date.now().toString(36)),
+      stfId: currentUser.stfId, staffCode: currentUser.staffCode, staffName: currentUser.name, branch: currentUser.branch,
+      section: $('inSection').value || currentUser.section || 'Snacks', date: dt, produced,
+      rawUsed: computeStaffAutoRaw(produced), notes: $('inNotes').value.trim()
+    };
+    const changes = diffEntries(old, rec);
+    if (old && !changes.length && !old.dirty) { toast('No changes to save'); return; }
+    rec.updatedAt = new Date().toISOString();
+    rec.dirty = 1; rec.syncState = 'pending'; rec.lastError = ''; rec.attempts = 0;
+    rec.serverUpdatedAt = old ? old.serverUpdatedAt || '' : '';
+    await dbPut('entries', rec);
+    if (changes.length) await addLog(key, old ? 'edited' : 'created', changes);
+    toast('Saved! Tap Upload to send', 'ok');
+    $('btnDeleteCurrent').classList.remove('hide');
+    await updatePill();
+    await refreshRecords();
+    scheduleSync(1200);
+  } catch (err) {
+    toast('Could not save: ' + (err.message || err), 'bad');
+  } finally { _saving = false; btn.disabled = false; }
+}
+
+function askDeleteEntry(dt) {
+  if (!currentUser || !dt) return;
+  _pendingDeleteDate = dt;
+  $('deleteConfirmMsg').textContent = 'Delete production entry for ' + fmtDate(dt) + '? This will also remove it from the server.';
+  $('deleteConfirmSheet').classList.remove('hide');
+}
+
+function closeDeleteConfirm() {
+  $('deleteConfirmSheet').classList.add('hide');
+  _pendingDeleteDate = null;
+}
+
+async function confirmDeleteAction() {
+  const dt = _pendingDeleteDate;
+  closeDeleteConfirm();
+  if (!dt) return;
+  await deleteEntryByDate(dt);
+}
+
+async function deleteEntryByDate(dt) {
+  if (!currentUser || !dt) return;
+  try {
+    const key = entryKey(currentUser.stfId, dt);
+    const local = await dbGet('entries', key);
+    const srv = (stateData.prodLogs || []).find(l => l.stfId === currentUser.stfId && l.date === dt);
+    const recId = (local && local.id) || (srv && srv.id) || '';
+
+    await dbDel('entries', key);
+    const lg = await logsFor(key);
+    for (const l of lg) await dbDel('log', l.lid);
+
+    stateData.prodLogs = (stateData.prodLogs || []).filter(l => !(l.stfId === currentUser.stfId && l.date === dt));
+    queueDeletion(currentUser.stfId, dt, recId);
+
+    toast('Entry deleted', 'ok');
+    if ($('inDate').value === dt) await loadDateOrTemplate();
+    await updatePill();
+    await refreshRecords();
+    scheduleSync(300);
+  } catch (err) {
+    toast('Delete failed: ' + (err.message || err), 'bad');
+  }
+}
+
+/* ============================== UPLOAD / SYNC ============================== */
+const sync = { busy: false, last: null, error: '', timer: null, retryDelay: 0 };
+function scheduleSync(ms) { clearTimeout(sync.timer); sync.timer = setTimeout(() => syncNow(false), ms); }
+
+function toServerRecord(e) {
+  return { id: e.id, stfId: e.stfId, staffCode: e.staffCode, staffName: e.staffName, branch: e.branch, section: e.section, date: e.date, produced: e.produced, rawUsed: e.rawUsed, notes: e.notes, updatedAt: e.updatedAt };
+}
+
+function setUploadButtons(stateClass, mainLabel, recLabel, disabled) {
+  const b1 = $('btnUploadNow'), t1 = $('btnUploadTxt');
+  const b2 = $('btnUploadRecTab'), t2 = $('btnUploadRecTxt');
+  if (b1 && t1) {
+    b1.className = 'btn upload-btn ' + stateClass;
+    b1.disabled = !!disabled;
+    t1.innerHTML = mainLabel;
+  }
+  if (b2 && t2) {
+    b2.className = 'btn upload-btn ' + stateClass;
+    b2.disabled = !!disabled;
+    t2.innerHTML = recLabel;
+  }
+}
+
+async function updatePill() {
+  const p = $('syncPill'); if (!p || !currentUser) return;
+  const dirty = (await myEntries()).filter(e => e.dirty);
+  const delQ = getDeletedQueue().filter(x => x.stfId === currentUser.stfId);
+  const pendingCount = dirty.length + delQ.length;
+
+  let cls = '', txt = '';
+  if (sync.busy) {
+    cls = 'busy'; txt = 'Uploading';
+    setUploadButtons('is-busy', '<span class="spin"></span> Uploading…', '<span class="spin"></span> Uploading…', true);
+  } else if (!navigator.onLine) {
+    cls = 'off'; txt = pendingCount ? pendingCount + ' Pending' : 'Offline';
+    if (pendingCount) {
+      setUploadButtons('has-pending', 'Upload Now (' + pendingCount + ' Pending)', 'Upload (' + pendingCount + ' Pending)', false);
+    } else {
+      setUploadButtons('is-done', 'Upload Done ✓', 'Upload Done ✓', false);
+    }
+  } else if (sync.error && pendingCount) {
+    cls = 'fail'; txt = 'Retry (' + pendingCount + ')';
+    setUploadButtons('is-error', 'Upload Failed · Tap to Retry (' + pendingCount + ')', 'Retry Upload (' + pendingCount + ')', false);
+  } else if (pendingCount) {
+    cls = 'pending'; txt = pendingCount + ' Pending';
+    setUploadButtons('has-pending', 'Upload Now (' + pendingCount + ' Pending)', 'Upload (' + pendingCount + ' Pending)', false);
+  } else {
+    txt = 'Synced';
+    setUploadButtons('is-done', 'Upload Done ✓', 'Upload Done ✓', false);
+  }
+  p.className = 'pill ' + cls; $('syncTxt').textContent = txt;
+  const sp = $('stPend'); if (sp) sp.textContent = pendingCount;
+}
+
+async function syncNow(manual) {
+  if (!currentUser || sync.busy) return;
+  if (!navigator.onLine) {
+    await updatePill();
+    if (manual) toast('You are offline. Data stays saved on phone.', 'bad');
+    return;
+  }
+  sync.busy = true; await updatePill();
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await fetchServerState();
+      const dirty = (await myEntries()).filter(e => e.dirty);
+      const delQ = getDeletedQueue().filter(x => x.stfId === currentUser.stfId);
+
+      let logs = stateData.prodLogs.filter(l => !delQ.some(d => d.stfId === l.stfId && d.date === l.date));
+      const adoptedFromServer = [];
+
+      dirty.forEach(e => {
+        const idx = logs.findIndex(l => l.stfId === e.stfId && l.date === e.date);
+        if (idx >= 0) {
+          const srv = logs[idx];
+          if (srv.updatedAt && srv.updatedAt > e.updatedAt && srv.updatedAt > (e.serverUpdatedAt || '')) {
+            adoptedFromServer.push({ e, srv });
+            return;
+          }
+          logs[idx] = { ...toServerRecord(e), id: srv.id || e.id };
+        } else {
+          logs.push(toServerRecord(e));
+        }
+      });
+
+      const hasServerChanges = (dirty.length > adoptedFromServer.length) || delQ.length > 0;
+      if (!hasServerChanges) {
+        if (adoptedFromServer.length) await reconcile(adoptedFromServer, []);
+        await pullFromServer();
+        break;
+      }
+
+      const t = withTimeout(25000);
+      let res;
+      try {
+        res = await fetch(SERVER_URL + '/api/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Access-Key': ACCESS_KEY },
+          body: JSON.stringify({ changes: { prodLogs: { v: logs, base: stateData.prodLogsRev || 0 } } }),
+          signal: t.signal
+        });
+      } finally {
+        t.clear();
+      }
+      if (res.status === 409) continue;
+      if (!res.ok) throw new Error('Server upload failed (' + res.status + ')');
+
+      setDeletedQueue(getDeletedQueue().filter(x => x.stfId !== currentUser.stfId));
+      stateData.prodLogs = logs;
+
+      const sent = dirty.filter(e => !adoptedFromServer.some(a => a.e.key === e.key));
+      await reconcile(adoptedFromServer, sent);
+      break;
+    }
+    sync.error = ''; sync.last = new Date(); sync.retryDelay = 0;
+    await pullFromServer();
+    await pruneOld();
+    if (manual) toast('Uploaded ✓', 'ok');
+  } catch (err) {
+    sync.error = err.name === 'AbortError' ? 'Server is slow' : (err.message || String(err));
+    const dirty = (await myEntries()).filter(e => e.dirty);
+    for (const e of dirty) { e.syncState = 'failed'; e.lastError = sync.error; e.attempts = (e.attempts || 0) + 1; await dbPut('entries', e); }
+    sync.retryDelay = Math.min(300000, (sync.retryDelay || 15000) * 2);
+    scheduleSync(sync.retryDelay);
+    if (manual) toast('Upload failed: ' + sync.error, 'bad');
+  } finally {
+    sync.busy = false; await updatePill(); await refreshRecords();
+  }
+}
+
+async function reconcile(adopted, sent) {
+  const nowIso = new Date().toISOString();
+  for (const e of sent) {
+    e.dirty = 0; e.syncState = 'synced'; e.lastError = ''; e.attempts = 0; e.serverUpdatedAt = e.updatedAt; e.syncedAt = nowIso;
+    await dbPut('entries', e);
+  }
+  for (const { e, srv } of adopted) {
+    await applyServerRecord(e, srv, 'Server copy kept (changed more recently)');
+  }
+}
+
+async function applyServerRecord(local, srv, note) {
+  const key = entryKey(srv.stfId, srv.date);
+  const rec = {
+    ...(local || {}), key, id: srv.id, stfId: srv.stfId, staffCode: srv.staffCode, staffName: srv.staffName,
+    branch: srv.branch, section: srv.section, date: srv.date, produced: srv.produced || [],
+    rawUsed: srv.rawUsed || [], notes: srv.notes || '', updatedAt: srv.updatedAt || new Date().toISOString(),
+    dirty: 0, syncState: 'synced', lastError: '', attempts: 0, serverUpdatedAt: srv.updatedAt || '', syncedAt: new Date().toISOString()
+  };
+  await dbPut('entries', rec);
+  if (local && note) await addLog(key, 'server', [note]);
+}
+
+async function pullFromServer() {
+  const cut = cutoffDate(), mine = await myEntries(), byKey = new Map(mine.map(e => [e.key, e]));
+  const delQ = getDeletedQueue().filter(x => x.stfId === currentUser.stfId);
+  for (const srv of (stateData.prodLogs || [])) {
+    if (srv.stfId !== currentUser.stfId || !srv.date || srv.date < cut) continue;
+    if (delQ.some(d => d.date === srv.date)) continue;
+    const local = byKey.get(entryKey(srv.stfId, srv.date));
+    if (!local) await applyServerRecord(null, srv);
+    else if (!local.dirty && (srv.updatedAt || '') > (local.serverUpdatedAt || '')) {
+      const ch = diffEntries(local, { produced: srv.produced || [], notes: srv.notes || '', section: srv.section });
+      await applyServerRecord(local, srv, ch.length ? 'Updated from server: ' + ch.join('; ') : '');
+    }
+  }
+}
+
+setInterval(() => { if (currentUser && !sync.busy) syncNow(false); }, AUTO_SYNC_MS);
+window.addEventListener('online', () => { if (currentUser) scheduleSync(500); updatePill(); });
+window.addEventListener('offline', updatePill);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && currentUser) scheduleSync(400); });
+
+/* ============================== MY RECORDS ============================== */
+function showTab(t) {
+  const rec = t === 'records';
+  $('panelEntry').classList.toggle('hide', rec); $('panelRecords').classList.toggle('hide', !rec);
+  $('tabEntry').classList.toggle('on', !rec); $('tabRecords').classList.toggle('on', rec);
+  if (rec) refreshRecords();
+  window.scrollTo({ top: 0 });
+}
+function sumItems(e) { return (e.produced || []).reduce((a, x) => a + (parseFloat(x.qty) || 0), 0); }
+
+async function refreshRecords() {
+  if (!currentUser) return;
+  const cut = cutoffDate(), all = (await myEntries()).filter(e => e.date >= cut);
+  const months = monthsList();
+  $('monthChips').innerHTML = `<button class="chip ${selectedMonth === 'all' ? 'on' : ''}" onclick="pickMonth('all')">Last ${HISTORY_MONTHS} Months</button>` +
+    months.map(m => `<button class="chip ${selectedMonth === m.ym ? 'on' : ''}" onclick="pickMonth('${m.ym}')">${esc(m.label)}</button>`).join('');
+  const list = selectedMonth === 'all' ? all : all.filter(e => e.date.startsWith(selectedMonth));
+  $('stDays').textContent = list.length;
+  $('stItems').textContent = Math.round(list.reduce((a, e) => a + sumItems(e), 0) * 100) / 100;
+
+  if (!list.length) { $('recList').innerHTML = '<div class="empty">No records in this period.</div>'; return; }
+  const open = new Set([...document.querySelectorAll('#recList .rec[data-open="1"]')].map(x => x.dataset.key));
+  const logsMap = {};
+  for (const e of list) logsMap[e.key] = await logsFor(e.key);
+  $('recList').innerHTML = list.map(e => {
+    const b = e.dirty
+      ? (e.syncState === 'failed' ? '<span class="badge failed">Retry</span>' : '<span class="badge pending">Pending</span>')
+      : '<span class="badge done-tick">Done ✓</span>';
+    const lg = logsMap[e.key] || [], isOpen = open.has(e.key);
+    return `<div class="rec" data-key="${esc(e.key)}" data-open="${isOpen ? 1 : 0}">
+      <div class="rec-h" onclick="toggleRec(this.parentElement)">
+        <div>
+          <b>${esc(fmtDate(e.date))}</b>
+          <div class="meta">${esc(e.section || '')} · ${(e.produced || []).length} item(s)${lg.length > 1 ? ' · edited ' + (lg.length - 1) + '×' : ''}</div>
+        </div>
+        ${b}
+      </div>
+      <div class="rec-body ${isOpen ? '' : 'hide'}">
+        <table>${(e.produced || []).map(x => `<tr><td>${esc(x.name)}</td><td>${esc(x.qty)} ${esc(x.unit)}</td></tr>`).join('')}</table>
+        ${(e.rawUsed || []).length ? `<div class="meta">Raw materials: ${(e.rawUsed).map(x => esc(x.name) + ' ' + esc(x.qty) + ' ' + esc(x.unit)).join(', ')}</div>` : ''}
+        ${e.notes ? `<div class="meta" style="margin-top:4px">Notes: ${esc(e.notes)}</div>` : ''}
+        ${e.lastError && e.dirty ? `<div class="alert bad" style="margin-top:8px">Upload issue: ${esc(e.lastError)}</div>` : ''}
+        <div style="margin:8px 0 4px;font-size:12px;color:var(--muted)"><b>History</b></div>
+        ${lg.length ? lg.map(l => `<div class="log"><b>${esc(fmtTime(l.at))}</b> · ${esc(l.action)}${(l.changes || []).length ? '<br>' + l.changes.map(esc).join('<br>') : ''}</div>`).join('') : '<div class="meta">No history on this phone.</div>'}
+        <div class="rec-actions">
+          <button class="btn sm" type="button" onclick="editRecord('${esc(e.date)}')">Edit Entry</button>
+          <button class="btn sm danger" type="button" onclick="askDeleteEntry('${esc(e.date)}')">Delete</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+function pickMonth(m) { selectedMonth = m; refreshRecords(); }
+function toggleRec(el) { const o = el.dataset.open === '1'; el.dataset.open = o ? '0' : '1'; el.querySelector('.rec-body').classList.toggle('hide', o); }
+function editRecord(date) { $('inDate').value = date; updateQuickDateButtons(); showTab('entry'); loadDateOrTemplate(); }
+
+/* ============================== OPEN APP / INIT ============================== */
+async function migrateOldQueue() {
+  let q = []; try { q = JSON.parse(localStorage.getItem(LS_PENDING_OLD) || '[]'); } catch (e) {}
+  if (!Array.isArray(q) || !q.length) return;
+  for (const r of q) {
+    if (!r || !r.stfId || !r.date) continue;
+    const key = entryKey(r.stfId, r.date);
+    if (await dbGet('entries', key)) continue;
+    await dbPut('entries', { ...r, key, dirty: 1, syncState: 'pending', lastError: '', attempts: 0, serverUpdatedAt: '', updatedAt: r.updatedAt || new Date().toISOString() });
+    await addLog(key, 'created', ['Moved from old offline queue']);
+  }
+  localStorage.removeItem(LS_PENDING_OLD);
+}
+
+async function openApp() {
+  $('viewLogin').classList.add('hide'); $('viewApp').classList.remove('hide');
+  ['tabs', 'btnMenu', 'syncPill'].forEach(i => $(i).classList.remove('hide'));
+  $('lblStaffName').textContent = currentUser.name;
+  $('lblStaffMeta').textContent = currentUser.branch + ' · ID: ' + currentUser.staffCode;
+  $('inSection').value = currentUser.section || 'Snacks';
+  $('inDate').value = todayStr();
+  updateQuickDateButtons();
+  try { await openDB(); await migrateOldQueue(); }
+  catch (e) { toast('Offline storage unavailable (' + e.message + ')', 'bad'); }
+  await loadDateOrTemplate(); await refreshRecords(); await updatePill();
+  scheduleSync(300);
+}
+
+async function checkForAppUpdate() {
+  const card = $('updCard'), title = $('updTitle'), body = $('updBody'), acts = $('updActions');
+  card.classList.remove('hide'); $('menuCard').classList.add('hide');
+  title.textContent = 'Checking for update...'; body.textContent = 'Current version: v' + APP_VERSION; acts.innerHTML = '';
+  try {
+    if (!UPDATE_INFO_URL || UPDATE_INFO_URL.includes('YOUR_USER')) throw new Error('Set UPDATE_INFO_URL in the app code to your version.json link.');
+    const res = await fetch(UPDATE_INFO_URL + (UPDATE_INFO_URL.includes('?') ? '&' : '?') + 't=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) throw new Error('Could not reach update file (' + res.status + ')');
+    const info = await res.json(), latest = String(info.version || '').trim();
+    if (!latest) throw new Error('Invalid version.json format.');
+    if (compareVer(latest, APP_VERSION) > 0) {
+      title.textContent = 'New Update Available: v' + latest;
+      body.innerHTML = 'You have <b>v' + APP_VERSION + '</b>. Latest is <b>v' + esc(latest) + '</b>.' + (info.notes ? '<br>' + esc(info.notes) : '');
+      if (info.apkUrl) acts.innerHTML = '<a class="btn sm" style="display:inline-block;text-decoration:none" href="' + esc(info.apkUrl) + '" target="_blank" rel="noopener">Download Update</a>';
+    } else { title.textContent = 'App is up to date'; body.textContent = 'Using latest version (v' + APP_VERSION + ').'; }
+  } catch (err) { title.textContent = 'Update check note'; body.textContent = err.message || String(err); }
+}
+function compareVer(a, b) {
+  const pa = String(a || '0').split('.').map(n => parseInt(n, 10) || 0), pb = String(b || '0').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const x = pa[i] || 0, y = pb[i] || 0; if (x > y) return 1; if (x < y) return -1; }
+  return 0;
+}
+
+(async function init() {
+  $('lblAppVer').textContent = APP_VERSION;
+  $('rawMaterialsDatalist').innerHTML = DEFAULT_RAW_MATERIALS.map(x => `<option value="${esc(x)}">`).join('');
+  $('outItemList').innerHTML = DEFAULT_OUTPUT_ITEMS.map(x => `<option value="${esc(x)}">`).join('');
+  const saved = localStorage.getItem(LS_SESS);
+  if (saved) {
+    try {
+      currentUser = JSON.parse(saved); loadCache();
+      try { await fetchServerState(); } catch (e) {}
+      await openApp();
+    } catch (e) { currentUser = null; }
+  }
+})();
+</script>
+</body>
+</html>
