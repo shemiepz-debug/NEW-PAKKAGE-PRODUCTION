@@ -10,56 +10,58 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
 
-      - name: Setup Java
-        uses: actions/setup-java@v6
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Prepare web bundle
         run: |
-          rm -rf .build_src www
-          mkdir -p .build_src www
+          rm -rf .stage_web www
+          mkdir -p .stage_web www
 
-          SRC_HTML=""
-          if [ -f "app_template.html" ]; then
-            SRC_HTML="app_template.html"
-          elif [ -f "index.html" ]; then
-            SRC_HTML="index.html"
+          if [ -f "index.html" ]; then
+            cp index.html .stage_web/index.html
+          elif [ -f "app_template.html" ]; then
+            cp app_template.html .stage_web/index.html
+          elif [ -f "www/index.html" ]; then
+            cp www/index.html .stage_web/index.html
           else
-            SRC_HTML=$(find . -maxdepth 4 \
-              -not -path '*/.*' \
-              -not -path './node_modules*' \
-              -not -path './android*' \
-              -not -path './www*' \
-              -type f -name "*.html" | head -n 1)
+            FOUND_HTML=$(find . -maxdepth 3 -not -path '*/.*' -not -path './node_modules*' -not -path './android*' -type f -name "*.html" | head -n 1)
+            if [ -z "$FOUND_HTML" ]; then
+              echo "Error: No HTML file found in repository"
+              exit 1
+            fi
+            cp "$FOUND_HTML" .stage_web/index.html
           fi
 
-          if [ -z "$SRC_HTML" ]; then
-            echo "Error: No source HTML file found outside www/android."
-            find . -maxdepth 3 -not -path '*/.*' -not -path './node_modules*'
-            exit 1
-          fi
+          cp .stage_web/index.html www/index.html
+          rm -rf .stage_web
 
-          echo "Staging HTML from: $SRC_HTML"
-          cp "$SRC_HTML" .build_src/index.html
-          cp .build_src/index.html www/index.html
-          rm -rf .build_src
-
-      - name: Create package.json and Capacitor config
+      - name: Setup Capacitor and Android project
         run: |
+          rm -rf android node_modules package-lock.json
+
           cat << 'EOF' > package.json
           {
             "name": "staff-production-tracker",
-            "version": "1.0.0",
-            "private": true
+            "version": "1.6.3",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^6.1.2",
+              "@capacitor/core": "^6.1.2"
+            },
+            "devDependencies": {
+              "@capacitor/cli": "^6.1.2"
+            }
           }
           EOF
 
@@ -67,24 +69,27 @@ jobs:
           {
             "appId": "com.branchops.production",
             "appName": "Staff Production Tracker",
-            "webDir": "www"
+            "webDir": "www",
+            "server": {
+              "androidScheme": "https",
+              "cleartext": true
+            }
           }
           EOF
 
-          npm install @capacitor/core @capacitor/cli @capacitor/android
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
-          npx cap copy android
+          npm install --no-audit --no-fund
+          npx cap add android --no-interactive || npx cap add android
+          npx cap sync android
 
       - name: Build debug APK
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew --stop
+          ./gradlew assembleDebug -Dorg.gradle.java.home="$JAVA_HOME"
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v4
         with:
           name: production-tracker-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
